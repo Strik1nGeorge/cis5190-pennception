@@ -10,5 +10,5 @@ for split in ${SPLITS:-fold0 fold1 fold2 fold3 fold4 no_cloudy no_sunny}; do
   name="${prefix}_$split"
   echo "=== start $name $(date +%H:%M:%S)"
   PYTHONUTF8=1 "$PY" -u train.py --split "$split" --name "$name" "$@" > "logs/ft_$name.log" 2>&1
-  echo "=== done $name exit $? $(date +%H:%M:%S): $(grep -E '^(final|classifier)' "logs/ft_$name.log" | tr '\n' ';')"
+  echo "=== done $name exit $? $(date +%H:%M:%S): $(grep -E '^final' "logs/ft_$name.log" | tr '\n' ';')"
 done

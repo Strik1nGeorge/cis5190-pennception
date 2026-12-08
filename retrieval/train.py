@@ -17,15 +17,6 @@ If the probability sits on one photo at distance d the loss is d / tau, so this 
 of tau), smoothed. It only asks for the probability to sit on *some* nearby photo (any direction, any session), not on
 all of them, so the eight views of a station need not look alike, unlike classifying stations or grid cells.
 
-The comparison Jiahao's guide suggests in its step 3 (--loss cls / soft): classify grid cells of --cell metres.
-The classes are the cells that hold training photos, and a class's coordinate is the mean position of its training
-photos. The classifier is a cosine classifier on the same descriptor, p_c = softmax_c(beta * cos(f_i, w_c)), with w_c
-starting as the class's mean clean descriptor (so before training it is a nearest-class-mean classifier) and learnt at
---head-lr times the backbone's learning rate. cls: cross-entropy with the photo's own cell. soft: cross-entropy with
-labels spread over the cells by distance, q_c proportional to exp(-(metres from photo i to class c) / tau). Both
-evaluate twice: as retrieval with the fine-tuned backbone (the "val" numbers, comparable with soft NCA) and as a
-classifier (top 5 classes, their coordinates averaged with the same softmax(100 * cosine) weights; and top 1).
-
 --model megaloc-nolin (or boq, megaloc; see vpr.py) fine-tunes a place-recognition model the same way instead of
 the DINOv2 release: its descriptor replaces the class + mean-patch one, the last --train-blocks blocks, the final norm
 and the aggregation head are trained, and backbone.pth then holds the whole model's state_dict (backbone.* and head.*),
@@ -40,12 +31,9 @@ Usage (inside CIS5190_519_Dataset/retrieval, with the .venv-gpu python):
       MegaLoc, its aggregation head only
   python train.py --split all --name mlhead_all --model megaloc-nolin --hw 224x224 --beta 30 --beta-eval 30 --tau 25 --train-blocks 0 --save
       every photo, for the submission (nothing to evaluate)
-  python train.py --split fold0 --name cls_fold0 --loss cls
-      classify 15 m cells instead
 Splits are common.py's: fold0..fold4, no_cloudy, no_sunny, no_1121, plus "all".
 Writes ft_runs/<name>/result.json (settings, curve, final errors), feats.pt (final descriptors of all 1696 photos) and,
-with --save, backbone.pth (same key names as the official DINOv2 checkpoint) and, for cls / soft, head.pth (class weights
-and coordinates).
+with --save, backbone.pth (same key names as the official DINOv2 checkpoint).
 """
 import argparse
 import importlib.util
@@ -68,7 +56,7 @@ from evaluate import predict_xy
 INPUT_HW = (224, 224)  # the input size the project requires
 SOURCE_HW = (384, 288)  # augmentation source: photos shrunk to 3:4; a crop of 50% of the area is still 272 x 204
 MEAN, STD = [0.485, 0.456, 0.406], [0.229, 0.224, 0.225]
-ARCHS = {"vitb14": dict(embed_dim=768, depth=12, num_heads=12), "vits14": dict(embed_dim=384, depth=12, num_heads=6)}
+ARCHS = {"vitb14": dict(embed_dim=768, depth=12, num_heads=12)}
 RUNS = HERE / "ft_runs"
 TOP_K, BETA_EVAL = 5, 100.0  # the submission's prediction rule
 
@@ -171,12 +159,7 @@ def main():
     p.add_argument("--batch", type=int, default=32)
     p.add_argument("--beta", type=float, default=100.0, help="softmax scale on cosine similarity during training")
     p.add_argument("--tau", type=float, default=10.0, help="metres; target weight exp(-distance / tau)")
-    p.add_argument("--loss", choices=("nca", "cls", "soft"), default="nca",
-                   help="nca: soft NCA over the gallery photos; cls / soft: classify grid cells (hard labels / by distance)")
-    p.add_argument("--cell", type=float, default=15.0, help="cls / soft: grid cell size in metres")
-    p.add_argument("--head-lr", type=float, default=10.0, help="cls / soft: class weights' learning rate as a multiple of --lr")
     p.add_argument("--wd", type=float, default=0.05)
-    p.add_argument("--no-aug", action="store_true")
     p.add_argument("--seed", type=int, default=0)
     p.add_argument("--save", action="store_true", help="also write backbone.pth")
     args = p.parse_args()
@@ -202,14 +185,6 @@ def main():
     kid = torch.tensor([ids[k] for k in keys])[tr].to(dev)
     same = kid[:, None] == kid[None, :]  # [n, n] same station, same visit: left out of the softmax
     logw = (-torch.cdist(xy[tr], xy[tr]) / args.tau).float().to(dev)  # [n, n] log target weight
-    if args.loss in ("cls", "soft"):
-        cell_of = [(int(x // args.cell), int(y // args.cell)) for x, y in xy[tr].tolist()]
-        cells = sorted(set(cell_of))  # the classes: cells that hold training photos
-        idx = {c: k for k, c in enumerate(cells)}
-        label = torch.tensor([idx[c] for c in cell_of])
-        centroid = torch.stack([xy[tr][label == k].mean(0) for k in range(len(cells))])  # [C, 2] metres, on the CPU
-        target = torch.softmax(-torch.cdist(xy[tr], centroid) / args.tau, 1).float().to(dev)  # [n, C] soft labels
-        label = label.to(dev)
 
     input_hw = tuple(int(v) for v in args.hw.split("x"))
     src, clean = load_images(rows, dev, input_hw)
@@ -247,63 +222,41 @@ def main():
         pred = to_latlon(predict_xy(f[qm] @ f[gm].T, xy[gm], "mean", TOP_K, args.beta_eval, None))
         return haversine_m(pred, ll[qm])
 
-    def cls_errors(f_all, k=TOP_K):
-        """cls / soft used as a classifier: its top k classes' coordinates averaged with softmax(100 * cosine) weights."""
-        f = F.normalize(f_all.double().cpu(), dim=1)
-        w = F.normalize(head[0].detach().double().cpu(), dim=1)
-        pred = to_latlon(predict_xy(f[qm] @ w.T, centroid, "mean", k, BETA_EVAL, None))
-        return haversine_m(pred, ll[qm])
-
     tr_dev = tr.to(dev)
     f_all = features()  # clean descriptors before any update
-    head = []
-    if args.loss in ("cls", "soft"):  # class weights start as each class's mean clean descriptor
-        w0 = torch.zeros(len(cells), f_all.shape[1], device=dev).index_add_(0, label, f_all[tr_dev].float())
-        head = [torch.nn.Parameter(F.normalize(w0, dim=1))]
     groups = [{"params": [q for q in params if q.ndim >= 2], "weight_decay": args.wd},
               {"params": [q for q in params if q.ndim < 2], "weight_decay": 0.0}]
-    if head:
-        groups.append({"params": head, "weight_decay": 0.0, "lr": args.lr * args.head_lr})
     opt = torch.optim.AdamW(groups, lr=args.lr)
     steps = math.ceil(n / args.batch)
     total, warm = steps * args.epochs, steps
     sched = torch.optim.lr_scheduler.LambdaLR(
         opt, lambda s: (s + 1) / warm if s < warm else 0.5 * (1 + math.cos(math.pi * (s - warm) / max(1, total - warm))))
 
-    curve, cls_curve, losses = [], [], []
+    curve, losses = [], []
     for ep in range(args.epochs):
         if ep:
             f_all = features()
         bank = f_all[tr_dev]
         if qm is not None:
             curve.append(round(errors(f_all).mean().item(), 2))
-            if head:
-                cls_curve.append(round(cls_errors(f_all).mean().item(), 2))
         perm = torch.randperm(n, device=dev)
         total_loss = 0.0
         for s in range(steps):
             b = perm[s * args.batch:(s + 1) * args.batch]
-            if args.no_aug:
-                x = (clean[tr_dev[b]].float().div(255) - mean) / std
-            else:
-                x = torch.stack([augment(src[i], mean, std, input_hw) for i in tr_dev[b].tolist()])
+            x = torch.stack([augment(src[i], mean, std, input_hw) for i in tr_dev[b].tolist()])
             with torch.autocast("cuda", dtype=torch.bfloat16):
                 f = describe(x)
-            if args.loss == "nca":
-                logits = (args.beta * f @ bank.T).masked_fill(same[b], float("-inf"))
-                loss = (torch.logsumexp(logits, 1) - torch.logsumexp(logits + logw[b], 1)).mean()
-            else:
-                logp = torch.log_softmax(args.beta * f @ F.normalize(head[0], dim=1).T, 1)
-                loss = F.nll_loss(logp, label[b]) if args.loss == "cls" else -(target[b] * logp).sum(1).mean()
+            logits = (args.beta * f @ bank.T).masked_fill(same[b], float("-inf"))
+            loss = (torch.logsumexp(logits, 1) - torch.logsumexp(logits + logw[b], 1)).mean()
             opt.zero_grad(set_to_none=True)
             loss.backward()
-            torch.nn.utils.clip_grad_norm_(params + head, 1.0)
+            torch.nn.utils.clip_grad_norm_(params, 1.0)
             opt.step()
             sched.step()
             total_loss += loss.item() * len(b)
         losses.append(round(total_loss / n, 4))
         print(f"epoch {ep + 1:2d}/{args.epochs}  loss {losses[-1]:.4f}" + (f"  val before it {curve[-1]:.2f} m" if curve else "")
-              + (f" (classifier {cls_curve[-1]:.2f} m)" if cls_curve else "") + f"  {time.time() - start:.0f}s", flush=True)
+              + f"  {time.time() - start:.0f}s", flush=True)
 
     f_all = features(fp32=True)
     out = RUNS / args.name
@@ -311,27 +264,14 @@ def main():
     torch.save({"files": [r["file_name"] for r in rows], "split": args.split, "feats": f_all.half().cpu()}, out / "feats.pt")
     result = {"args": vars(args), "split": args.split, "n_train": n, "loss": losses, "val_curve_bf16": curve,
               "minutes": round((time.time() - start) / 60, 2)}
-    if head:
-        result["n_classes"] = len(cells)
-        result["val_cls_curve_bf16"] = cls_curve
     if qm is not None:
         err = errors(f_all)
         result["val"] = summary(err)
         result["val_errors_m"] = [round(e, 2) for e in err.tolist()]
         result["val_files"] = [r["file_name"] for r, q in zip(rows, qm.tolist()) if q]
         report("final (fp32)", result["val"])
-        if head:
-            err = cls_errors(f_all)
-            result["val_cls"] = summary(err)
-            result["val_cls_top1"] = summary(cls_errors(f_all, 1))
-            result["val_cls_errors_m"] = [round(e, 2) for e in err.tolist()]
-            report("classifier top 5 (fp32)", result["val_cls"])
-            report("classifier top 1 (fp32)", result["val_cls_top1"])
     if args.save:
         torch.save({k: v.detach().cpu() for k, v in net.state_dict().items()}, out / "backbone.pth")
-        if head:
-            torch.save({"weight": F.normalize(head[0].detach(), dim=1).cpu(), "latlon": to_latlon(centroid),
-                        "cells": cells, "cell_m": args.cell, "beta": args.beta}, out / "head.pth")
     with open(out / "result.json", "w", encoding="utf-8") as fh:
         json.dump(result, fh, indent=1)
     print(f"wrote {out} in {result['minutes']} min", flush=True)

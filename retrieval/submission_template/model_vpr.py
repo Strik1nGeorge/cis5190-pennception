@@ -26,7 +26,6 @@ GALLERY_SIZE = 1696  # photos in the gallery stored in model.pth
 DIM = 12288  # descriptor size
 TOP_K, BETA = 5, 100.0  # average the top 5 matches with weights softmax(BETA * cosine similarity)
 INPUT_HW = (224, 224)  # input height, width, as the project requires; must match preprocess.py
-NET_HW = None  # if set, (h, w): the 224 x 224 input is upsampled (bilinear) to this size inside the network
 IMAGE_MEAN = [0.485, 0.456, 0.406]
 IMAGE_STD = [0.229, 0.224, 0.225]
 DEFAULT_WEIGHTS_PATH = Path(__file__).with_name("model.pth")
@@ -215,8 +214,6 @@ class RetrievalNet(nn.Module):
         self.register_buffer("gallery_latlon", torch.zeros(GALLERY_SIZE, 2, dtype=torch.float64))
 
     def embed(self, x: torch.Tensor) -> torch.Tensor:
-        if NET_HW is not None and tuple(x.shape[-2:]) != tuple(NET_HW):
-            x = F.interpolate(x, size=NET_HW, mode="bilinear", align_corners=False)  # adds no detail, only more patches
         t = self.backbone.tokens(x, self.final_norm)
         h, w = x.shape[-2] // 14, x.shape[-1] // 14
         f = t[:, 1:].transpose(1, 2).reshape(len(t), -1, h, w)

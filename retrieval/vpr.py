@@ -157,23 +157,8 @@ class VPRNet(nn.Module):
             return self.head(f.float(), t[:, 0].float())
 
 
-def low_rank(linear, rank):
-    """Replace a Linear by its best rank-r approximation (two Linears, from the SVD of the weight)."""
-    w = linear.weight.detach().float()
-    u, s, vh = torch.linalg.svd(w, full_matrices=False)
-    print(f"low rank {rank}: keeps {100 * (s[:rank] ** 2).sum().item() / (s ** 2).sum().item():.1f}% of the weight's energy")
-    a = nn.Linear(w.shape[1], rank, bias=False, device=w.device)
-    b = nn.Linear(rank, w.shape[0], device=w.device)
-    with torch.no_grad():
-        a.weight.copy_(s[:rank, None] * vh[:rank])
-        b.weight.copy_(u[:, :rank])
-        b.bias.copy_(linear.bias)
-    return nn.Sequential(a, b)
-
-
 def load_vpr(kind, device="cpu"):
-    """kind: megaloc or boq; megaloc-nolin drops MegaLoc's last linear layer (16640-d descriptor), megaloc-r<k>
-    replaces it by a rank-k approximation (both only to shrink the package)."""
+    """kind: megaloc or boq; megaloc-nolin drops MegaLoc's last linear layer (16640-d descriptor, a smaller package)."""
     kind, _, variant = kind.partition("-")
     with torch.device(device):  # build the parameters straight on the device
         net = VPRNet(kind)
@@ -197,8 +182,6 @@ def load_vpr(kind, device="cpu"):
     del sd, bb, hd
     if variant == "nolin":
         net.head.linear = None
-    elif variant.startswith("r"):
-        net.head.linear = low_rank(net.head.linear, int(variant[1:]))
     n = sum(p.numel() for p in net.parameters())
     print(f"{kind}{'-' + variant if variant else ''}: {n / 1e6:.1f} M parameters", flush=True)
     return net
@@ -214,15 +197,13 @@ def load_photos(paths, hw, dev, opener=Image.open):
 
 
 @torch.no_grad()
-def descriptors(net, photos, bs=32, up=None):
-    """up: (h, w) to upsample the (already resized) input to inside the network, bilinear, like the package would."""
+def descriptors(net, photos, bs=32):
+    """uint8 photos [n, 3, h, w] -> L2-normalised descriptors [n, d], float64 on the CPU."""
     dev = photos.device
     mean, std = torch.tensor(MEAN, device=dev).view(3, 1, 1), torch.tensor(STD, device=dev).view(3, 1, 1)
     out = []
     for i in range(0, len(photos), bs):
         x = (photos[i:i + bs].float().div(255) - mean) / std
-        if up:
-            x = F.interpolate(x, size=up, mode="bilinear", align_corners=False)
         out.append(net(x).float())
     return F.normalize(torch.cat(out).double().cpu(), dim=1)
 
@@ -239,8 +220,7 @@ def errors(f, fs, xy, ll, sll, masks, beta, k=TOP_K):
 def main():
     p = argparse.ArgumentParser()
     p.add_argument("--models", nargs="+", default=["megaloc", "boq"])
-    p.add_argument("--sizes", nargs="+", default=["224x224"],
-                   help="input height x width, e.g. 224x224; AxB@CxD = photos resized to AxB, then upsampled to CxD in the net")
+    p.add_argument("--sizes", nargs="+", default=["224x224"], help="input height x width (the project requires 224x224)")
     p.add_argument("--betas", nargs="+", type=float, default=[10, 30, 100, 300])
     p.add_argument("--ks", nargs="+", type=int, default=[TOP_K], help="how many top matches to average")
     p.add_argument("--save-feats", action="store_true", help="write vpr_runs/feats_<model>_<size>.pt")
@@ -263,9 +243,7 @@ def main():
 
     table = []
     for size in args.sizes:
-        load, _, inner = size.partition("@")
-        hw = tuple(int(v) for v in load.split("x"))
-        up = tuple(int(v) for v in inner.split("x")) if inner else None
+        hw = tuple(int(v) for v in size.split("x"))
         t0 = time.time()
         photos = load_photos([r["path"] for r in rows], hw, dev)
         sphotos = load_photos([SAMPLES / r["file_name"] for r in samp], hw, dev, opener=pre.load_image)
@@ -273,10 +251,10 @@ def main():
         for m, net in nets.items():
             torch.cuda.synchronize()
             t0 = time.time()
-            f = descriptors(net, photos, up=up)
+            f = descriptors(net, photos)
             torch.cuda.synchronize()
             dt = time.time() - t0
-            fs = descriptors(net, sphotos, up=up)
+            fs = descriptors(net, sphotos)
             if args.save_feats:
                 torch.save({"files": [r["file_name"] for r in rows], "feats": f.float(), "sample_feats": fs.float()},
                            out_dir / f"feats_{m}_{size}.pt")
@@ -287,8 +265,8 @@ def main():
                     row[s] = round(e[s].mean().item(), 2)
                     row[s + "_median"] = round(e[s].median().item(), 2)
                     row[s + "_over50"] = round((e[s] > 50).float().mean().item(), 4)
-                row["5fold"] = round(sum(row[s] for s in FOLDS) / 5, 2)
-                row["cs"] = round((row["no_cloudy"] + row["no_sunny"]) / 2, 2)
+                row["5fold"] = round(sum(e[s].mean().item() for s in FOLDS) / 5, 2)
+                row["cs"] = round((e["no_cloudy"].mean().item() + e["no_sunny"].mean().item()) / 2, 2)
                 row["samples"] = round(e["samples"].mean().item(), 2)
                 row["samples_errors"] = [round(v, 1) for v in e["samples"].tolist()]
                 table.append(row)

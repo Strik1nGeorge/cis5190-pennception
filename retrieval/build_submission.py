@@ -18,14 +18,13 @@ coordinates of every gallery photo. The gallery is computed with the packaged co
 import argparse
 import importlib.util
 import re
-import shutil
 import sys
 
 import torch
 
 from common import HERE, load_rows
 
-ARCHS = {"vitb14": (768, 12, 12, "ViT-B/14"), "vits14": (384, 12, 6, "ViT-S/14")}
+ARCHS = {"vitb14": (768, 12, 12, "ViT-B/14")}
 
 
 def import_from(path, name):
