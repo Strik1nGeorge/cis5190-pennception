@@ -1,0 +1,18 @@
+# data, weights and results are not part of the repository (see README: Setup and Weights)
+__pycache__/
+*.pyc
+dataset/
+*.pth
+*.pt
+*.safetensors
+retrieval/vpr_weights/
+retrieval/ft_runs/
+retrieval/submissions/
+retrieval/checks/
+retrieval/vpr_runs/*.json
+retrieval/logs/*.log
+retrieval/fig_examples.jpg
+baseline/runs/
+baseline/submissions/
+baseline/logs/*.log
+demo/demo_out/
